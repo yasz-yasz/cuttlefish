@@ -34,8 +34,14 @@ jobs:
         run: |
           mkdir -p ~/vm-builder/{work,out,tools}
           cd ~/vm-builder/tools
-          MAGISK_URL=$(curl -s https://api.github.com/repos/topjohnwu/Magisk/releases/latest | grep "browser_download_url.*apk" | cut -d '"' -f 4)
-          wget -q "$MAGISK_URL" -O Magisk.apk
+
+          MAGISK_URL=$(curl -s https://api.github.com/repos/topjohnwu/Magisk/releases/latest | grep -Eo 'https://[^"]+/Magisk[^"]*\.apk' | head -n 1)
+          if [ -z "$MAGISK_URL" ]; then
+            MAGISK_URL="https://github.com/topjohnwu/Magisk/releases/download/v27.0/Magisk-v27.0.apk"
+          fi
+
+          echo "Mengunduh dari: $MAGISK_URL"
+          curl -fL --retry 3 "$MAGISK_URL" -o Magisk.apk
           unzip -q Magisk.apk -d magisk_extracted
           cp magisk_extracted/lib/x86_64/libmagiskboot.so ~/vm-builder/tools/magiskboot
           chmod +x ~/vm-builder/tools/magiskboot
@@ -60,13 +66,11 @@ jobs:
             cpio -idm < ../ramdisk.cpio 2>/dev/null || true
           fi
 
-          # Simpan binary Magisk ARM64 di sbin/overlay tanpa menimpa /init asli
           mkdir -p sbin overlay.d/sbin
           cp ~/vm-builder/tools/magisk_extracted/lib/arm64-v8a/libmagisk64.so sbin/magisk64
           cp ~/vm-builder/tools/magisk_extracted/lib/arm64-v8a/libmagisk64.so overlay.d/sbin/magisk64
           chmod 755 sbin/magisk64 overlay.d/sbin/magisk64
 
-          # Kompres ulang ramdisk.img (gzip agar kompatibel dengan -initrd QEMU)
           find . -print0 | cpio --null -H newc -o | gzip -9 > ~/vm-builder/out/ramdisk.img
 
       - name: 6. Konversi System & Vendor ke Raw Image + Buat Userdata
