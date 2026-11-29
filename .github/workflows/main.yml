@@ -3,14 +3,14 @@ name: Build Rooted Cuttlefish ARM64 QEMU Image
 on:
   workflow_dispatch:
     inputs:
-      branch:
-        description: 'Branch Android CI (contoh: aosp-main, aosp-android15-gsi)'
+      img_zip_url:
+        description: 'URL langsung ZIP image Cuttlefish/ROM ARM64 (kosongkan untuk pakai sumber otomatis)'
+        required: false
+        default: ''
+      build_label:
+        description: 'Label versi / build tag rilis'
         required: true
-        default: 'aosp-main'
-      target:
-        description: 'Target Cuttlefish ARM64'
-        required: true
-        default: 'aosp_cf_arm64_only_phone-trunk_staging-userdebug'
+        default: 'latest'
       userdata_size_gb:
         description: 'Ukuran partisi userdata.img (dalam GB)'
         required: true
@@ -41,54 +41,59 @@ jobs:
             curl jq unzip p7zip-full cpio gzip lz4 xz-utils zstd \
             android-sdk-libsparse-utils e2fsprogs python3 qemu-utils file
 
-      - name: Ambil Build ID Terbaru & Unduh Cuttlefish ARM64
+      - name: Unduh & Ekstrak Paket Image Cuttlefish ARM64
         env:
-          BRANCH: ${{ github.event.inputs.branch }}
-          TARGET: ${{ github.event.inputs.target }}
+          IMG_ZIP_URL: ${{ github.event.inputs.img_zip_url }}
+          BUILD_LABEL: ${{ github.event.inputs.build_label }}
         run: |
           mkdir -p work/raw work/unpack work/qemu_bundle
           cd work/raw
 
-          echo "Mendeteksi Build ID terbaru dari redirect ci.android.com..."
-          LATEST_ENTRY="https://ci.android.com/builds/branches/${BRANCH}/targets/${TARGET}/latest"
-          REDIRECT_URL=$(curl -sIL -o /dev/null -w '%{url_effective}' "$LATEST_ENTRY")
-          echo "URL Efektif: $REDIRECT_URL"
+          RESOLVED_URL="$IMG_ZIP_URL"
 
-          BUILD_ID=$(echo "$REDIRECT_URL" | grep -oE '/submitted/[0-9]+/' | tr -d '/submitted/' | head -n 1)
-
-          if [ -z "$BUILD_ID" ]; then
-            echo "Fallback: mengambil daftar artefak HTML dari ${LATEST_ENTRY}..."
-            BUILD_ID=$(curl -sL "$LATEST_ENTRY" | grep -oE 'submitted/[0-9]+' | head -n 1 | cut -d'/' -f2)
+          # Jika URL tidak diisi manual, cari rilis ZIP Cuttlefish/ARM64 terbaru dari GitHub Releases publik
+          if [ -z "$RESOLVED_URL" ]; then
+            echo "Mencari rilis paket image Cuttlefish/ARM64 publik di GitHub..."
+            for repo in "yasz-yasz/cuttlefish" "google/android-cuttlefish"; do
+              FOUND_URL=$(curl -fsSL "https://api.github.com/repos/${repo}/releases" 2>/dev/null \
+                | jq -r '[.[].assets[]? | select(.name | test("cuttlefish.*arm64.*\\.(zip|tar\\.gz)$"; "i")) | .browser_download_url] | .[0] // empty')
+              if [ -n "$FOUND_URL" ]; then
+                RESOLVED_URL="$FOUND_URL"
+                echo "Ditemukan aset dari ${repo}: $RESOLVED_URL"
+                break
+              fi
+            done
           fi
 
-          if [ -z "$BUILD_ID" ]; then
-            echo "Gagal mendeteksi BUILD_ID dari ${LATEST_ENTRY}"
+          if [ -z "$RESOLVED_URL" ]; then
+            echo "ERROR: Tidak ada URL image yang diberikan dan tidak ditemukan aset rilis otomatis."
+            echo "Isi input 'img_zip_url' dengan URL langsung file .zip image Cuttlefish ARM64 saat menjalankan workflow."
             exit 1
           fi
 
-          echo "Ditemukan Build ID: $BUILD_ID"
-          echo "BUILD_ID=$BUILD_ID" >> $GITHUB_ENV
+          SAFE_TAG="${BUILD_LABEL//[^a-zA-Z0-9._-]/_}"
+          if [ "$SAFE_TAG" == "latest" ]; then
+            SAFE_TAG="build-$(date -u +%Y%m%d-%H%M%S)"
+          fi
+          echo "BUILD_TAG=$SAFE_TAG" >> $GITHUB_ENV
 
-          BASE_CLEAN=$(echo "$TARGET" | sed -E 's/-(trunk_staging|next|userdebug|user|eng)//g')
-          BASE_NO_VARIANT=$(echo "$TARGET" | sed -E 's/-(userdebug|user|eng)$//')
+          echo "Mengunduh paket dari: $RESOLVED_URL"
+          curl -fL --retry 3 --retry-delay 3 -o package_download "$RESOLVED_URL"
+          ls -lh package_download
 
-          CANDIDATE_1="${BASE_CLEAN}-img-${BUILD_ID}.zip"
-          CANDIDATE_2="${BASE_NO_VARIANT}-img-${BUILD_ID}.zip"
-          BASE_RAW_URL="https://ci.android.com/builds/submitted/${BUILD_ID}/${TARGET}/latest/raw"
-
-          echo "Mencoba mengunduh ${CANDIDATE_1}..."
-          if curl -fL --retry 3 -o cuttlefish-img.zip "${BASE_RAW_URL}/${CANDIDATE_1}"; then
-            echo "Berhasil mengunduh ${CANDIDATE_1}"
-          elif curl -fL --retry 3 -o cuttlefish-img.zip "${BASE_RAW_URL}/${CANDIDATE_2}"; then
-            echo "Berhasil mengunduh ${CANDIDATE_2}"
+          if tar -tzf package_download >/dev/null 2>&1; then
+            tar -xzf package_download -C ../unpack
+          elif unzip -tq package_download >/dev/null 2>&1; then
+            unzip -q package_download -d ../unpack
           else
-            echo "Gagal mengunduh paket img ZIP untuk Build ID ${BUILD_ID}"
+            echo "Format arsip tidak dikenali (bukan .tar.gz maupun .zip)."
+            file package_download
             exit 1
           fi
 
-          unzip -q cuttlefish-img.zip -d ../unpack
-          rm -f cuttlefish-img.zip
-          ls -lh ../unpack
+          rm -f package_download
+          echo "Isi hasil ekstrak:"
+          find ../unpack -maxdepth 3 -ls
 
       - name: Unduh Tool Resmi unpack_bootimg dari AOSP
         run: |
@@ -97,28 +102,33 @@ jobs:
           chmod +x work/unpack_bootimg.py
           python3 work/unpack_bootimg.py --help >/dev/null
 
-      - name: Ekstrak Kernel & Ramdisk dari boot.img / vendor_boot.img
+      - name: Ekstrak Kernel & Ramdisk
         run: |
           mkdir -p work/boot_out work/vboot_out work/ramdisk_fs
 
-          if [ ! -f work/unpack/boot.img ]; then
-            echo "File boot.img tidak ditemukan di dalam arsip Cuttlefish!"
-            ls -la work/unpack
+          BOOT_IMG=$(find work/unpack -name "boot.img" | head -n 1)
+          VBOOT_IMG=$(find work/unpack -name "vendor_boot.img" | head -n 1)
+          DIRECT_KERNEL=$(find work/unpack -name "kernel" -o -name "Image*" | head -n 1)
+          DIRECT_RAMDISK=$(find work/unpack -name "ramdisk.img" | head -n 1)
+
+          if [ -n "$BOOT_IMG" ]; then
+            echo "Mengekstrak boot.img: $BOOT_IMG"
+            python3 work/unpack_bootimg.py --boot_img "$BOOT_IMG" --out work/boot_out
+            cp work/boot_out/kernel work/qemu_bundle/kernel
+          elif [ -n "$DIRECT_KERNEL" ]; then
+            echo "Menggunakan kernel langsung: $DIRECT_KERNEL"
+            cp "$DIRECT_KERNEL" work/qemu_bundle/kernel
+          else
+            echo "ERROR: Tidak ditemukan boot.img maupun file kernel."
             exit 1
           fi
 
-          python3 work/unpack_bootimg.py \
-            --boot_img work/unpack/boot.img \
-            --out work/boot_out
-
-          cp work/boot_out/kernel work/qemu_bundle/kernel
-
-          if [ -f work/unpack/vendor_boot.img ]; then
-            python3 work/unpack_bootimg.py \
-              --boot_img work/unpack/vendor_boot.img \
-              --out work/vboot_out
+          if [ -n "$VBOOT_IMG" ]; then
+            echo "Mengekstrak vendor_boot.img: $VBOOT_IMG"
+            python3 work/unpack_bootimg.py --boot_img "$VBOOT_IMG" --out work/vboot_out
           fi
 
+          EXTRACTED_ANY=0
           for rfile in work/boot_out/ramdisk* work/vboot_out/vendor_ramdisk*; do
             [ -f "$rfile" ] || continue
             FTYPE=$(file -b "$rfile")
@@ -137,7 +147,25 @@ jobs:
                 cpio -idmu --quiet < "../../$rfile"
               fi
             )
+            EXTRACTED_ANY=1
           done
+
+          if [ "$EXTRACTED_ANY" -eq 0 ] && [ -n "$DIRECT_RAMDISK" ]; then
+            echo "Mengekstrak ramdisk.img langsung: $DIRECT_RAMDISK"
+            FTYPE=$(file -b "$DIRECT_RAMDISK")
+            (
+              cd work/ramdisk_fs
+              if echo "$FTYPE" | grep -qi "gzip"; then
+                gzip -dc "../../$DIRECT_RAMDISK" | cpio -idmu --quiet
+              elif echo "$FTYPE" | grep -qi "LZ4"; then
+                lz4 -dc "../../$DIRECT_RAMDISK" | cpio -idmu --quiet
+              elif echo "$FTYPE" | grep -qi "XZ"; then
+                xz -dc "../../$DIRECT_RAMDISK" | cpio -idmu --quiet
+              elif echo "$FTYPE" | grep -qi "cpio"; then
+                cpio -idmu --quiet < "../../$DIRECT_RAMDISK"
+              fi
+            )
+          fi
 
       - name: Patch Ramdisk dengan Magisk Root (ARM64)
         run: |
@@ -206,25 +234,32 @@ jobs:
         env:
           USERDATA_GB: ${{ github.event.inputs.userdata_size_gb }}
         run: |
-          if [ -f work/unpack/system.img ]; then
-            if file work/unpack/system.img | grep -q "Android sparse image"; then
+          SYS_IMG=$(find work/unpack -name "system.img" | head -n 1)
+          VEN_IMG=$(find work/unpack -name "vendor.img" | head -n 1)
+          SUP_IMG=$(find work/unpack -name "super.img" | head -n 1)
+
+          if [ -n "$SYS_IMG" ]; then
+            if file "$SYS_IMG" | grep -q "Android sparse image"; then
               echo "Mengonversi system.img ke raw image..."
-              simg2img work/unpack/system.img work/qemu_bundle/system.img
+              simg2img "$SYS_IMG" work/qemu_bundle/system.img
             else
-              cp work/unpack/system.img work/qemu_bundle/system.img
+              cp "$SYS_IMG" work/qemu_bundle/system.img
             fi
-          elif [ -f work/unpack/super.img ]; then
-            echo "Mengekstrak partisi dari super.img..."
-            simg2img work/unpack/super.img work/unpack/super.raw.img || cp work/unpack/super.img work/unpack/super.raw.img
-            cp work/unpack/super.raw.img work/qemu_bundle/super.img
+          elif [ -n "$SUP_IMG" ]; then
+            echo "Menyiapkan super.img..."
+            if file "$SUP_IMG" | grep -q "Android sparse image"; then
+              simg2img "$SUP_IMG" work/qemu_bundle/super.img
+            else
+              cp "$SUP_IMG" work/qemu_bundle/super.img
+            fi
           fi
 
-          if [ -f work/unpack/vendor.img ]; then
-            if file work/unpack/vendor.img | grep -q "Android sparse image"; then
+          if [ -n "$VEN_IMG" ]; then
+            if file "$VEN_IMG" | grep -q "Android sparse image"; then
               echo "Mengonversi vendor.img ke raw image..."
-              simg2img work/unpack/vendor.img work/qemu_bundle/vendor.img
+              simg2img "$VEN_IMG" work/qemu_bundle/vendor.img
             else
-              cp work/unpack/vendor.img work/qemu_bundle/vendor.img
+              cp "$VEN_IMG" work/qemu_bundle/vendor.img
             fi
           fi
 
@@ -254,7 +289,7 @@ jobs:
           EOF
           chmod +x work/qemu_bundle/run-qemu-example.sh
 
-          ARCHIVE_NAME="android-cuttlefish-arm64-rooted-${BUILD_ID}.tar.gz"
+          ARCHIVE_NAME="android-cuttlefish-arm64-rooted-${BUILD_TAG}.tar.gz"
           echo "ARCHIVE_NAME=$ARCHIVE_NAME" >> $GITHUB_ENV
 
           tar -czvf "$ARCHIVE_NAME" -C work/qemu_bundle .
@@ -263,13 +298,11 @@ jobs:
       - name: Publikasikan ke GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: cuttlefish-arm64-rooted-${{ env.BUILD_ID }}
-          name: Android Cuttlefish ARM64 Rooted QEMU (${{ env.BUILD_ID }})
+          tag_name: cuttlefish-arm64-rooted-${{ env.BUILD_TAG }}
+          name: Android Cuttlefish ARM64 Rooted QEMU (${{ env.BUILD_TAG }})
           body: |
             Paket ROM **Android Cuttlefish ARM64 (Magisk Rooted)** siap pakai untuk QEMU (`-machine virt`).
-            - **Branch:** `${{ github.event.inputs.branch }}`
-            - **Target:** `${{ github.event.inputs.target }}`
-            - **Build ID:** `${{ env.BUILD_ID }}`
+            - **Build Tag:** `${{ env.BUILD_TAG }}`
             - **Isi Arsip:** `kernel`, `ramdisk.img` (patched Magisk), `system.img`/`super.img`, `vendor.img`, `userdata.img`, `Magisk.apk`, dan `run-qemu-example.sh`.
           files: ${{ env.ARCHIVE_NAME }}
           
