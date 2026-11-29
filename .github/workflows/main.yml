@@ -1,0 +1,170 @@
+name: Build Cuttlefish ARM64 QEMU Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Branch Android CI (contoh: aosp-main, aosp-android15-gsi)'
+        required: true
+        default: 'aosp-main'
+      target:
+        description: 'Target Cuttlefish ARM64'
+        required: true
+        default: 'aosp_cf_arm64_only_phone-trunk_staging-userdebug'
+      userdata_size_gb:
+        description: 'Ukuran partisi userdata.img (dalam GB)'
+        required: true
+        default: '8'
+
+permissions:
+  contents: write
+
+jobs:
+  build-cuttlefish-qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Bersihkan Ruang Disk Runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h
+
+      - name: Instal Utilitas Android Image & QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            curl jq unzip p7zip-full cpio gzip lz4 xz-utils \
+            android-sdk-libsparse-utils e2fsprogs python3 qemu-utils
+
+      - name: Ambil Build ID Terbaru & Unduh Cuttlefish ARM64
+        env:
+          BRANCH: ${{ github.event.inputs.branch }}
+          TARGET: ${{ github.event.inputs.target }}
+        run: |
+          mkdir -p work/raw work/unpack work/qemu_bundle
+          cd work/raw
+
+          echo "Mencari Build ID terbaru untuk ${BRANCH} / ${TARGET}..."
+          API_URL="https://androidbuildinternal.googleapis.com/android/internal/build/v3/builds?branch=${BRANCH}&target=${TARGET}&buildAttemptStatus=complete&successful=true&maxResults=1"
+          BUILD_ID=$(curl -sL "$API_URL" | jq -r '.builds[0].buildId')
+
+          if [ -z "$BUILD_ID" ] || [ "$BUILD_ID" == "null" ]; then
+            echo "Gagal mengambil Build ID otomatis. Periksa nama branch/target."
+            exit 1
+          fi
+
+          echo "Ditemukan Build ID: $BUILD_ID"
+          echo "BUILD_ID=$BUILD_ID" >> $GITHUB_ENV
+
+          IMG_ZIP="${TARGET/-trunk_staging/}-img-${BUILD_ID}.zip"
+          DOWNLOAD_URL="https://ci.android.com/builds/submitted/${BUILD_ID}/${TARGET}/latest/raw/${IMG_ZIP}"
+
+          echo "Mengunduh ${IMG_ZIP}..."
+          curl -fL --retry 3 -o cuttlefish-img.zip "$DOWNLOAD_URL"
+          unzip -q cuttlefish-img.zip -d ../unpack
+          rm -f cuttlefish-img.zip
+          ls -lh ../unpack
+
+      - name: Unduh Tool Resmi unpack_bootimg dari AOSP
+        run: |
+          curl -sL "https://android.googlesource.com/platform/system/tools/mkbootimg/+/refs/heads/main/unpack_bootimg.py?format=TEXT" \
+            | base64 -d > work/unpack_bootimg.py
+          chmod +x work/unpack_bootimg.py
+
+      - name: Ekstrak Kernel & Ramdisk dari boot.img / vendor_boot.img
+        run: |
+          mkdir -p work/boot_out work/vboot_out work/ramdisk_merge
+
+          # 1. Ekstrak boot.img (mengandung kernel & generic ramdisk)
+          python3 work/unpack_bootimg.py \
+            --boot_img work/unpack/boot.img \
+            --out work/boot_out
+
+          cp work/boot_out/kernel work/qemu_bundle/kernel
+
+          # 2. Ekstrak vendor_boot.img (mengandung driver virtio QEMU/Cuttlefish)
+          if [ -f work/unpack/vendor_boot.img ]; then
+            python3 work/unpack_bootimg.py \
+              --boot_img work/unpack/vendor_boot.img \
+              --out work/vboot_out
+          fi
+
+          # 3. Gabungkan semua pecahan ramdisk menjadi satu ramdisk.img untuk QEMU
+          cat work/boot_out/ramdisk* work/vboot_out/vendor_ramdisk* 2>/dev/null > work/qemu_bundle/ramdisk.img
+
+          ls -lh work/qemu_bundle/kernel work/qemu_bundle/ramdisk.img
+
+      - name: Konversi Sparse Image (system & vendor) dan Buat userdata.img
+        env:
+          USERDATA_GB: ${{ github.event.inputs.userdata_size_gb }}
+        run: |
+          # Konversi system.img dari Android sparse ke raw ext4/erofs
+          if file work/unpack/system.img | grep -q "Android sparse image"; then
+            echo "Mengonversi system.img ke raw image..."
+            simg2img work/unpack/system.img work/qemu_bundle/system.img
+          else
+            cp work/unpack/system.img work/qemu_bundle/system.img
+          fi
+
+          # Konversi vendor.img jika tersedia
+          if [ -f work/unpack/vendor.img ]; then
+            if file work/unpack/vendor.img | grep -q "Android sparse image"; then
+              echo "Mengonversi vendor.img ke raw image..."
+              simg2img work/unpack/vendor.img work/qemu_bundle/vendor.img
+            else
+              cp work/unpack/vendor.img work/qemu_bundle/vendor.img
+            fi
+          fi
+
+          # Buat partisi userdata.img kosong terformat ext4
+          echo "Membuat userdata.img (${USERDATA_GB} GB)..."
+          truncate -s "${USERDATA_GB}G" work/qemu_bundle/userdata.img
+          mkfs.ext4 -F -L userdata work/qemu_bundle/userdata.img
+
+          # Bersihkan file sementara agar ruang disk lega saat kompresi
+          rm -rf work/raw work/unpack work/boot_out work/vboot_out
+          df -h
+
+      - name: Buat Script Contoh Perintah Boot QEMU & Kompres ke tar.gz
+        run: |
+          cat << 'EOF' > work/qemu_bundle/run-qemu-example.sh
+          #!/usr/bin/env bash
+          qemu-system-aarch64 \
+            -machine virt,gic-version=3 \
+            -cpu cortex-a72 -smp 4 -m 4096 \
+            -kernel kernel \
+            -initrd ramdisk.img \
+            -append "console=ttyAMA0 earlycon=pl011,0x9000000 androidboot.hardware=cutf_cvm androidboot.selinux=permissive" \
+            -drive if=none,file=system.img,format=raw,id=sys -device virtio-blk-pci,drive=sys \
+            -drive if=none,file=vendor.img,format=raw,id=ven -device virtio-blk-pci,drive=ven \
+            -drive if=none,file=userdata.img,format=raw,id=usr -device virtio-blk-pci,drive=usr \
+            -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+            -device virtio-gpu-pci \
+            -vnc :0
+          EOF
+          chmod +x work/qemu_bundle/run-qemu-example.sh
+
+          ARCHIVE_NAME="android-cuttlefish-arm64-${BUILD_ID}.tar.gz"
+          echo "ARCHIVE_NAME=$ARCHIVE_NAME" >> $GITHUB_ENV
+
+          tar -czvf "$ARCHIVE_NAME" -C work/qemu_bundle .
+          ls -lh "$ARCHIVE_NAME"
+
+      - name: Publikasikan ke GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: cuttlefish-arm64-${{ env.BUILD_ID }}
+          name: Android Cuttlefish ARM64 QEMU (${{ env.BUILD_ID }})
+          body: |
+            Paket ROM **Android Cuttlefish ARM64** siap pakai untuk QEMU (`-machine virt`).
+            - **Branch:** `${{ github.event.inputs.branch }}`
+            - **Target:** `${{ github.event.inputs.target }}`
+            - **Build ID:** `${{ env.BUILD_ID }}`
+            - **Isi Arsip:** `kernel`, `ramdisk.img`, `system.img`, `vendor.img`, `userdata.img`, dan `run-qemu-example.sh`.
+          files: ${{ env.ARCHIVE_NAME }}
+          
