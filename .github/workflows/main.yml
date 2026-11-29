@@ -1,4 +1,4 @@
-name: Build Cuttlefish ARM64 QEMU Image
+name: Build Rooted Cuttlefish ARM64 QEMU Image
 
 on:
   workflow_dispatch:
@@ -34,12 +34,12 @@ jobs:
           sudo apt-get clean
           df -h
 
-      - name: Instal Utilitas Android Image & QEMU
+      - name: Instal Utilitas Android Image, Magisk Patch & QEMU
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            curl jq unzip p7zip-full cpio gzip lz4 xz-utils \
-            android-sdk-libsparse-utils e2fsprogs python3 qemu-utils
+            curl jq unzip p7zip-full cpio gzip lz4 xz-utils zstd \
+            android-sdk-libsparse-utils e2fsprogs python3 qemu-utils file
 
       - name: Ambil Build ID Terbaru & Unduh Cuttlefish ARM64
         env:
@@ -78,24 +78,109 @@ jobs:
 
       - name: Ekstrak Kernel & Ramdisk dari boot.img / vendor_boot.img
         run: |
-          mkdir -p work/boot_out work/vboot_out work/ramdisk_merge
+          mkdir -p work/boot_out work/vboot_out work/ramdisk_fs
 
-          # 1. Ekstrak boot.img (mengandung kernel & generic ramdisk)
+          # 1. Ekstrak boot.img (kernel & generic ramdisk)
           python3 work/unpack_bootimg.py \
             --boot_img work/unpack/boot.img \
             --out work/boot_out
 
           cp work/boot_out/kernel work/qemu_bundle/kernel
 
-          # 2. Ekstrak vendor_boot.img (mengandung driver virtio QEMU/Cuttlefish)
+          # 2. Ekstrak vendor_boot.img (driver virtio QEMU/Cuttlefish)
           if [ -f work/unpack/vendor_boot.img ]; then
             python3 work/unpack_bootimg.py \
               --boot_img work/unpack/vendor_boot.img \
               --out work/vboot_out
           fi
 
-          # 3. Gabungkan semua pecahan ramdisk menjadi satu ramdisk.img untuk QEMU
-          cat work/boot_out/ramdisk* work/vboot_out/vendor_ramdisk* 2>/dev/null > work/qemu_bundle/ramdisk.img
+          # 3. Dekompresi semua pecahan ramdisk ke satu direktori kerja (work/ramdisk_fs)
+          for rfile in work/boot_out/ramdisk* work/vboot_out/vendor_ramdisk*; do
+            [ -f "$rfile" ] || continue
+            FTYPE=$(file -b "$rfile")
+            echo "Mengekstrak $rfile ($FTYPE)..."
+            (
+              cd work/ramdisk_fs
+              if echo "$FTYPE" | grep -qi "gzip"; then
+                gzip -dc "../../$rfile" | cpio -idmu --quiet
+              elif echo "$FTYPE" | grep -qi "LZ4"; then
+                lz4 -dc "../../$rfile" | cpio -idmu --quiet
+              elif echo "$FTYPE" | grep -qi "XZ"; then
+                xz -dc "../../$rfile" | cpio -idmu --quiet
+              elif echo "$FTYPE" | grep -qi "Zstandard"; then
+                zstd -dc "../../$rfile" | cpio -idmu --quiet
+              elif echo "$FTYPE" | grep -qi "cpio"; then
+                cpio -idmu --quiet < "../../$rfile"
+              fi
+            )
+          done
+
+      - name: Patch Ramdisk dengan Magisk Root (ARM64)
+        run: |
+          mkdir -p work/magisk_pkg
+          MAGISK_URL=$(curl -sL "https://api.github.com/repos/topjohnwu/Magisk/releases/latest" \
+            | jq -r '.assets[] | select(.name | test("^Magisk-v.*\\.apk$")) | .browser_download_url' | head -n 1)
+
+          if [ -z "$MAGISK_URL" ]; then
+            echo "Gagal mendapatkan URL rilis Magisk terbaru."
+            exit 1
+          fi
+
+          echo "Mengunduh Magisk dari: $MAGISK_URL"
+          curl -fL --retry 3 -o work/magisk_pkg/Magisk.apk "$MAGISK_URL"
+          cp work/magisk_pkg/Magisk.apk work/qemu_bundle/Magisk.apk
+          unzip -q work/magisk_pkg/Magisk.apk -d work/magisk_pkg/extracted
+
+          # Lokasi biner ARM64 di dalam Magisk APK (mendukung Magisk v27+ maupun v28+)
+          LIB_DIR="work/magisk_pkg/extracted/lib/arm64-v8a"
+          ls -lh "$LIB_DIR"
+
+          MAGISKINIT_BIN="$LIB_DIR/libmagiskinit.so"
+          if [ -f "$LIB_DIR/libmagisk.so" ]; then
+            MAGISK_BIN="$LIB_DIR/libmagisk.so"
+          elif [ -f "$LIB_DIR/libmagisk64.so" ]; then
+            MAGISK_BIN="$LIB_DIR/libmagisk64.so"
+          else
+            echo "Biner utama Magisk ARM64 tidak ditemukan di $LIB_DIR"
+            exit 1
+          fi
+
+          # Siapkan struktur Magisk overlay di dalam rootfs ramdisk
+          mkdir -p work/ramdisk_fs/overlay.d/sbin work/ramdisk_fs/.backup
+
+          # Simpan init asli ke .backup/init sebelum diganti magiskinit
+          if [ -f work/ramdisk_fs/init ]; then
+            cp -p work/ramdisk_fs/init work/ramdisk_fs/.backup/init
+          fi
+
+          cp "$MAGISKINIT_BIN" work/ramdisk_fs/init
+          chmod 0750 work/ramdisk_fs/init
+
+          # Kompres biner magisk ke overlay.d/sbin
+          xz -9 -c "$MAGISK_BIN" > work/ramdisk_fs/overlay.d/sbin/magisk64.xz
+          if [ -f "$LIB_DIR/libmagisk32.so" ]; then
+            xz -9 -c "$LIB_DIR/libmagisk32.so" > work/ramdisk_fs/overlay.d/sbin/magisk32.xz
+          fi
+          if [ -f "$LIB_DIR/libmagiskpolicy.so" ]; then
+            xz -9 -c "$LIB_DIR/libmagiskpolicy.so" > work/ramdisk_fs/overlay.d/sbin/magiskpolicy.xz
+          fi
+          if [ -f "work/magisk_pkg/extracted/assets/stub.apk" ]; then
+            xz -9 -c "work/magisk_pkg/extracted/assets/stub.apk" > work/ramdisk_fs/overlay.d/sbin/stub.xz
+          fi
+
+          # Konfigurasi Magisk init
+          cat << 'EOF' > work/ramdisk_fs/.backup/.magisk
+          KEEPVERITY=true
+          KEEPFORCEENCRYPT=true
+          PATCHVBMETAFLAG=false
+          RECOVERYMODE=false
+          EOF
+
+          # Repack seluruh ramdisk_fs menjadi satu ramdisk.img (cpio + gzip)
+          (
+            cd work/ramdisk_fs
+            find . | cpio -o -H newc --quiet | gzip -9 > ../qemu_bundle/ramdisk.img
+          )
 
           ls -lh work/qemu_bundle/kernel work/qemu_bundle/ramdisk.img
 
@@ -103,7 +188,6 @@ jobs:
         env:
           USERDATA_GB: ${{ github.event.inputs.userdata_size_gb }}
         run: |
-          # Konversi system.img dari Android sparse ke raw ext4/erofs
           if file work/unpack/system.img | grep -q "Android sparse image"; then
             echo "Mengonversi system.img ke raw image..."
             simg2img work/unpack/system.img work/qemu_bundle/system.img
@@ -111,7 +195,6 @@ jobs:
             cp work/unpack/system.img work/qemu_bundle/system.img
           fi
 
-          # Konversi vendor.img jika tersedia
           if [ -f work/unpack/vendor.img ]; then
             if file work/unpack/vendor.img | grep -q "Android sparse image"; then
               echo "Mengonversi vendor.img ke raw image..."
@@ -121,16 +204,15 @@ jobs:
             fi
           fi
 
-          # Buat partisi userdata.img kosong terformat ext4
           echo "Membuat userdata.img (${USERDATA_GB} GB)..."
           truncate -s "${USERDATA_GB}G" work/qemu_bundle/userdata.img
           mkfs.ext4 -F -L userdata work/qemu_bundle/userdata.img
 
-          # Bersihkan file sementara agar ruang disk lega saat kompresi
-          rm -rf work/raw work/unpack work/boot_out work/vboot_out
+          # Bersihkan file sementara sebelum pengarsipan
+          rm -rf work/raw work/unpack work/boot_out work/vboot_out work/ramdisk_fs work/magisk_pkg
           df -h
 
-      - name: Buat Script Contoh Perintah Boot QEMU & Kompres ke tar.gz
+      - name: Buat Script Contoh Boot QEMU & Kompres ke tar.gz
         run: |
           cat << 'EOF' > work/qemu_bundle/run-qemu-example.sh
           #!/usr/bin/env bash
@@ -149,7 +231,7 @@ jobs:
           EOF
           chmod +x work/qemu_bundle/run-qemu-example.sh
 
-          ARCHIVE_NAME="android-cuttlefish-arm64-${BUILD_ID}.tar.gz"
+          ARCHIVE_NAME="android-cuttlefish-arm64-rooted-${BUILD_ID}.tar.gz"
           echo "ARCHIVE_NAME=$ARCHIVE_NAME" >> $GITHUB_ENV
 
           tar -czvf "$ARCHIVE_NAME" -C work/qemu_bundle .
@@ -158,13 +240,13 @@ jobs:
       - name: Publikasikan ke GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: cuttlefish-arm64-${{ env.BUILD_ID }}
-          name: Android Cuttlefish ARM64 QEMU (${{ env.BUILD_ID }})
+          tag_name: cuttlefish-arm64-rooted-${{ env.BUILD_ID }}
+          name: Android Cuttlefish ARM64 Rooted QEMU (${{ env.BUILD_ID }})
           body: |
-            Paket ROM **Android Cuttlefish ARM64** siap pakai untuk QEMU (`-machine virt`).
+            Paket ROM **Android Cuttlefish ARM64 (Magisk Rooted)** siap pakai untuk QEMU (`-machine virt`).
             - **Branch:** `${{ github.event.inputs.branch }}`
             - **Target:** `${{ github.event.inputs.target }}`
             - **Build ID:** `${{ env.BUILD_ID }}`
-            - **Isi Arsip:** `kernel`, `ramdisk.img`, `system.img`, `vendor.img`, `userdata.img`, dan `run-qemu-example.sh`.
+            - **Isi Arsip:** `kernel`, `ramdisk.img` (patched Magisk), `system.img`, `vendor.img`, `userdata.img`, `Magisk.apk`, dan `run-qemu-example.sh`.
           files: ${{ env.ARCHIVE_NAME }}
           
