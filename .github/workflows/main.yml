@@ -1,102 +1,231 @@
-name: Build Rooted Android QEMU Image
+name: Build PixelExperience 13 QEMU ARM64 Rooted
 
 on:
   workflow_dispatch:
     inputs:
-      android_version:
-        description: 'Versi Basis OS (android-11 / android-13)'
+      gsi_url:
+        description: "URL GSI (.img.xz)"
         required: true
-        default: 'android-13'
-      userdata_size:
-        description: 'Ukuran Storage Internal VM (misal 8G, 16G)'
-        required: true
-        default: '8G'
+        default: "https://github.com/ponces/treble_build_pe/releases/download/v2023.09.14-plus/PixelExperience_Plus_arm64-ab-13.0-20230914-UNOFFICIAL.img.xz"
+      aosp_branch:
+        description: "Branch AOSP Cuttlefish untuk Kernel, Ramdisk & Vendor"
+        required: false
+        default: "aosp-android13-gsi"
 
 permissions:
   contents: write
 
 jobs:
-  assemble-rooted-qemu:
+  build-qemu-package:
     runs-on: ubuntu-latest
     steps:
-      - name: 1. Bebaskan Ruang Disk Runner
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free up runner disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo apt-get clean
           df -h
 
-      - name: 2. Instal Tool Image & QEMU Utils
+      - name: Install required tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y android-sdk-libsparse-utils qemu-utils cpio lz4 unzip wget curl p7zip-full
+          sudo apt-get install -y \
+            xz-utils \
+            unzip \
+            curl \
+            jq \
+            cpio \
+            lz4 \
+            zstd \
+            e2fsprogs \
+            android-sdk-libsparse-utils \
+            abootimg
 
-      - name: 3. Siapkan Direktori Kerja & Magiskboot
+      - name: Prepare directories
         run: |
-          mkdir -p ~/vm-builder/{work,out,tools}
-          cd ~/vm-builder/tools
+          mkdir -p work/{gsi,cf,magisk,out}
 
-          MAGISK_URL=$(curl -s https://api.github.com/repos/topjohnwu/Magisk/releases/latest | grep -Eo 'https://[^"]+/Magisk[^"]*\.apk' | head -n 1)
-          if [ -z "$MAGISK_URL" ]; then
-            MAGISK_URL="https://github.com/topjohnwu/Magisk/releases/download/v27.0/Magisk-v27.0.apk"
+      - name: Download & extract PixelExperience 13 GSI (.img.xz)
+        run: |
+          curl -fL --retry 3 -o work/gsi/gsi.img.xz "${{ github.event.inputs.gsi_url }}"
+          xz -d -v work/gsi/gsi.img.xz
+          if file work/gsi/gsi.img | grep -qi "Android sparse image"; then
+            simg2img work/gsi/gsi.img work/out/system.img
+            rm -f work/gsi/gsi.img
+          else
+            mv work/gsi/gsi.img work/out/system.img
+          fi
+          ls -lh work/out/system.img
+
+      - name: Fetch AOSP Cuttlefish ARM64 (Kernel, Ramdisk, Vendor)
+        run: |
+          BRANCH="${{ github.event.inputs.aosp_branch }}"
+          TARGET="aosp_cf_arm64_phone-userdebug"
+
+          # Ambil Build ID green terbaru dari Android CI
+          BUILD_JSON=$(curl -fsSL "https://androidbuildinternal.googleapis.com/android/internal/build/v3/builds?branch=${BRANCH}&target=${TARGET}&buildAttemptStatus=complete&buildType=submitted&maxResults=1&successful=true")
+          BUILD_ID=$(echo "$BUILD_JSON" | jq -r '.builds[0].buildId')
+
+          if [ -z "$BUILD_ID" ] || [ "$BUILD_ID" = "null" ]; then
+            echo "Gagal mendapatkan BUILD_ID dari branch ${BRANCH}"
+            exit 1
+          fi
+          echo "Menggunakan AOSP Build ID: $BUILD_ID"
+
+          IMG_ZIP="aosp_cf_arm64_phone-img-${BUILD_ID}.zip"
+          curl -fL --retry 3 -o "work/cf/${IMG_ZIP}" \
+            "https://androidbuildinternal.googleapis.com/android/internal/build/v3/builds/${BUILD_ID}/${TARGET}/attempts/latest/artifacts/${IMG_ZIP}/url"
+
+          unzip -o "work/cf/${IMG_ZIP}" -d work/cf/extracted
+          ls -lh work/cf/extracted
+
+      - name: Unpack Kernel & Ramdisk and prepare Vendor & Userdata
+        run: |
+          cd work/cf/extracted
+
+          # Ekstrak boot.img untuk mendapatkan kernel (Image) & ramdisk dasar
+          if [ -f boot.img ]; then
+            unpack_bootimg --boot_img boot.img --out unpacked_boot || abootimg -x boot.img
           fi
 
-          echo "Mengunduh dari: $MAGISK_URL"
-          curl -fL --retry 3 "$MAGISK_URL" -o Magisk.apk
-          unzip -q Magisk.apk -d magisk_extracted
-          cp magisk_extracted/lib/x86_64/libmagiskboot.so ~/vm-builder/tools/magiskboot
-          chmod +x ~/vm-builder/tools/magiskboot
+          if [ -f unpacked_boot/kernel ]; then
+            cp unpacked_boot/kernel ../../out/Image
+          elif [ -f zImage ]; then
+            cp zImage ../../out/Image
+          elif [ -f kernel ]; then
+            cp kernel ../../out/Image
+          else
+            echo "Kernel tidak ditemukan di boot.img"
+            exit 1
+          fi
 
-      - name: 4. Unduh Base Image VirtIO ARM64 (Treble & GSI Ready)
-        run: |
-          cd ~/vm-builder/work
-          BUILD_ID="11414184"
-          wget -q "https://ci.android.com/builds/submitted/${BUILD_ID}/aosp_cf_arm64_phone-userdebug/latest/raw/aosp_cf_arm64_phone-img-${BUILD_ID}.zip" -O base_img.zip
-          unzip -q base_img.zip
-          ls -lh
-
-      - name: 5. Ekstrak Kernel & Ramdisk Tanpa Merusak First Stage Init
-        run: |
-          cd ~/vm-builder/work
-          ~/vm-builder/tools/magiskboot unpack boot.img
-          mv kernel ~/vm-builder/out/kernel
-
+          # Gabungkan ramdisk dari boot.img + vendor_boot.img (jika ada) untuk GKI Android 13
           mkdir -p ramdisk_root
-          cd ramdisk_root
-          if [ -f ../ramdisk.cpio ]; then
-            cpio -idm < ../ramdisk.cpio 2>/dev/null || true
+          if [ -f unpacked_boot/ramdisk ]; then
+            (cd ramdisk_root && (lz4 -dc ../unpacked_boot/ramdisk 2>/dev/null || gzip -dc ../unpacked_boot/ramdisk 2>/dev/null || cat ../unpacked_boot/ramdisk) | cpio -idmu 2>/dev/null || true)
+          elif [ -f initrd.img ]; then
+            (cd ramdisk_root && (lz4 -dc ../initrd.img 2>/dev/null || gzip -dc ../initrd.img 2>/dev/null || cat ../initrd.img) | cpio -idmu 2>/dev/null || true)
           fi
 
-          mkdir -p sbin overlay.d/sbin
-          cp ~/vm-builder/tools/magisk_extracted/lib/arm64-v8a/libmagisk64.so sbin/magisk64
-          cp ~/vm-builder/tools/magisk_extracted/lib/arm64-v8a/libmagisk64.so overlay.d/sbin/magisk64
-          chmod 755 sbin/magisk64 overlay.d/sbin/magisk64
+          if [ -f vendor_boot.img ]; then
+            unpack_bootimg --boot_img vendor_boot.img --out unpacked_vendor_boot || true
+            for vr in unpacked_vendor_boot/vendor_ramdisk*; do
+              if [ -f "$vr" ]; then
+                (cd ramdisk_root && (lz4 -dc "../$vr" 2>/dev/null || gzip -dc "../$vr" 2>/dev/null || cat "../$vr") | cpio -idmu 2>/dev/null || true)
+              fi
+            done
+          fi
 
-          find . -print0 | cpio --null -H newc -o | gzip -9 > ~/vm-builder/out/ramdisk.img
+          (cd ramdisk_root && find . -print0 | cpio --null -o -H newc | gzip -9 > ../../out/ramdisk-stock.img)
 
-      - name: 6. Konversi System & Vendor ke Raw Image + Buat Userdata
+          # Siapkan vendor.img (konversi jika sparse)
+          if [ -f vendor.img ]; then
+            if file vendor.img | grep -qi "Android sparse image"; then
+              simg2img vendor.img ../../out/vendor.img
+            else
+              cp vendor.img ../../out/vendor.img
+            fi
+          else
+            echo "vendor.img tidak ditemukan di paket Cuttlefish"
+            exit 1
+          fi
+
+          # Siapkan userdata.img (4GB ext4 kosong siap pakai)
+          truncate -s 4G ../../out/userdata.img
+          mkfs.ext4 -F -L userdata ../../out/userdata.img
+
+      - name: Patch Ramdisk with Magisk Root & bundle Magisk.apk
         run: |
-          cd ~/vm-builder/work
-          simg2img system.img ~/vm-builder/out/system.img
-          simg2img vendor.img ~/vm-builder/out/vendor.img
+          # Unduh rilis resmi Magisk terbaru
+          MAGISK_URL=$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest | jq -r '.assets[] | select(.name | test("^Magisk-v.*\\.apk$")) | .browser_download_url' | head -n 1)
+          curl -fL --retry 3 -o work/out/Magisk.apk "$MAGISK_URL"
 
-          qemu-img create -f qcow2 ~/vm-builder/out/userdata.qcow2 "${{ github.event.inputs.userdata_size }}"
+          unzip -o work/out/Magisk.apk -d work/magisk/apk
+          MAGISKBOOT=$(find work/magisk/apk -path "*arm64*" -name "libmagiskboot.so" | head -n 1)
+          MAGISKINIT=$(find work/magisk/apk -path "*arm64*" -name "libmagiskinit.so" | head -n 1)
+          MAGISK64=$(find work/magisk/apk -path "*arm64*" -name "libmagisk64.so" -o -name "libmagisk.so" | head -n 1)
+          STUB=$(find work/magisk/apk -name "stub.apk" | head -n 1)
 
-          cat << 'EOF' > ~/vm-builder/out/boot_args.txt
-          console=ttyAMA0 androidboot.hardware=cutf_cvm androidboot.selinux=permissive androidboot.slot_suffix=_a loop.max_part=7
+          # Gunakan magiskboot x86_64 dari APK untuk patch ramdisk di runner Ubuntu
+          MAGISKBOOT_X86=$(find work/magisk/apk -path "*x86_64*" -name "libmagiskboot.so" | head -n 1)
+          chmod +x "$MAGISKBOOT_X86"
+
+          cp work/out/ramdisk-stock.img work/magisk/ramdisk.cpio.gz
+          cd work/magisk
+          gzip -d ramdisk.cpio.gz
+
+          cp "$MAGISKINIT" magiskinit
+          xz -9 -c "$MAGISK64" > magisk64.xz
+          mkdir -p .backup
+          cp ramdisk.cpio .backup/ramdisk.cpio
+
+          cat << 'EOF' > config
+          KEEPVERITY=false
+          KEEPFORCEENCRYPT=false
+          RECOVERYMODE=false
           EOF
 
-      - name: 7. Kemas Arsip Paket ROM VM
-        run: |
-          cd ~/vm-builder/out
-          ls -lh
-          tar -czvf android-qemu-arm64-rooted.tar.gz kernel ramdisk.img system.img vendor.img userdata.qcow2 boot_args.txt
+          "$MAGISKBOOT_X86" cpio ramdisk.cpio \
+            "add 0750 init magiskinit" \
+            "mkdir 0750 overlay.d" \
+            "mkdir 0750 overlay.d/sbin" \
+            "add 0644 overlay.d/sbin/magisk64.xz magisk64.xz" \
+            "patch" \
+            "backup .backup/ramdisk.cpio" \
+            "mkdir 000 .backup" \
+            "add 000 .backup/.magisk config"
 
-      - name: 8. Rilis Paket ROM ke GitHub Releases
-        uses: softprops/action-gh-release@v2
+          if [ -n "$STUB" ]; then
+            xz -9 -c "$STUB" > stub.xz
+            "$MAGISKBOOT_X86" cpio ramdisk.cpio "add 0644 overlay.d/sbin/stub.xz stub.xz"
+          fi
+
+          gzip -9 -c ramdisk.cpio > ../out/ramdisk.img
+          rm -f ../out/ramdisk-stock.img
+
+      - name: Create QEMU start script & package tar.gz
+        run: |
+          cat << 'EOF' > work/out/start-qemu.sh
+          #!/usr/bin/env bash
+          set -e
+          DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+          qemu-system-aarch64 \
+            -machine virt,virtualization=on \
+            -cpu cortex-a72 \
+            -smp 4 \
+            -m 4096 \
+            -kernel "$DIR/Image" \
+            -initrd "$DIR/ramdisk.img" \
+            -append "console=ttyAMA0 androidboot.hardware=cutf_cvm androidboot.selinux=permissive" \
+            -drive file="$DIR/system.img",if=none,id=system,format=raw \
+            -device virtio-blk-device,drive=system \
+            -drive file="$DIR/vendor.img",if=none,id=vendor,format=raw \
+            -device virtio-blk-device,drive=vendor \
+            -drive file="$DIR/userdata.img",if=none,id=userdata,format=raw \
+            -device virtio-blk-device,drive=userdata \
+            -device virtio-gpu-pci \
+            -netdev user,id=net0,hostfwd=tcp::5555-:5555 \
+            -device virtio-net-device,netdev=net0
+          EOF
+          chmod +x work/out/start-qemu.sh
+
+          tar -czvf pe13-qemu-arm64-rooted.tar.gz -C work/out \
+            Image \
+            ramdisk.img \
+            system.img \
+            vendor.img \
+            userdata.img \
+            Magisk.apk \
+            start-qemu.sh
+
+          ls -lh pe13-qemu-arm64-rooted.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: "rom-arm64-rooted-${{ github.run_number }}"
-          name: "Android QEMU ARM64 Rooted Image (Build #${{ github.run_number }})"
-          body: |
-            Paket base image Android QEMU ARM64 dengan init aman, SELinux Permissive, dan dukungan penggantian `system.img` dengan file **GSI (Project Treble)**.
-          files: ~/vm-builder/out/android-qemu-arm64-rooted.tar.gz
+          name: pe13-qemu-arm64-rooted
+          path: pe13-qemu-arm64-rooted.tar.gz
+          retention-days: 7
           
