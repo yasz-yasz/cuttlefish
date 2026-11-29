@@ -7,10 +7,10 @@ on:
         description: "URL GSI (.img.xz)"
         required: true
         default: "https://github.com/ponces/treble_build_pe/releases/download/v2023.09.14-plus/PixelExperience_Plus_arm64-ab-13.0-20230914-UNOFFICIAL.img.xz"
-      aosp_branch:
-        description: "Branch AOSP Cuttlefish untuk Kernel, Ramdisk & Vendor"
-        required: false
-        default: "aosp-android13-gsi"
+      kernel_url:
+        description: "URL aset rilis GitHub kernel / boot.img ARM64"
+        required: true
+        default: "https://github.com/jqssun/android-lineage-qemu/releases/download/v2026.11.24/boot_arm64only.img"
 
 permissions:
   contents: write
@@ -40,16 +40,17 @@ jobs:
             zstd \
             e2fsprogs \
             android-sdk-libsparse-utils \
-            abootimg
+            abootimg \
+            file
 
       - name: Prepare directories
         run: |
-          mkdir -p work/{gsi,cf,magisk,out}
+          mkdir -p work/{gsi,kernel,magisk,vendor_tmp,out}
 
       - name: Download & extract PixelExperience 13 GSI (.img.xz)
         run: |
-          curl -fL --retry 3 -o work/gsi/gsi.img.xz "${{ github.event.inputs.gsi_url }}"
-          xz -d -v work/gsi/gsi.img.xz
+          curl -fL --retry 3 --retry-delay 2 -o work/gsi/gsi.img.xz "${{ github.event.inputs.gsi_url }}"
+          xz -d -f -v work/gsi/gsi.img.xz
           if file work/gsi/gsi.img | grep -qi "Android sparse image"; then
             simg2img work/gsi/gsi.img work/out/system.img
             rm -f work/gsi/gsi.img
@@ -58,105 +59,116 @@ jobs:
           fi
           ls -lh work/out/system.img
 
-      - name: Fetch AOSP Cuttlefish ARM64 (Kernel, Ramdisk, Vendor)
+      - name: Fetch ARM64 Kernel (Image) & Ramdisk from GitHub Release
         run: |
-          BRANCH="${{ github.event.inputs.aosp_branch }}"
-          TARGET="aosp_cf_arm64_phone-userdebug"
+          cd work/kernel
+          KERNEL_SRC="${{ github.event.inputs.kernel_url }}"
 
-          # Ambil Build ID green terbaru dari Android CI
-          BUILD_JSON=$(curl -fsSL "https://androidbuildinternal.googleapis.com/android/internal/build/v3/builds?branch=${BRANCH}&target=${TARGET}&buildAttemptStatus=complete&buildType=submitted&maxResults=1&successful=true")
-          BUILD_ID=$(echo "$BUILD_JSON" | jq -r '.builds[0].buildId')
-
-          if [ -z "$BUILD_ID" ] || [ "$BUILD_ID" = "null" ]; then
-            echo "Gagal mendapatkan BUILD_ID dari branch ${BRANCH}"
-            exit 1
-          fi
-          echo "Menggunakan AOSP Build ID: $BUILD_ID"
-
-          IMG_ZIP="aosp_cf_arm64_phone-img-${BUILD_ID}.zip"
-          curl -fL --retry 3 -o "work/cf/${IMG_ZIP}" \
-            "https://androidbuildinternal.googleapis.com/android/internal/build/v3/builds/${BUILD_ID}/${TARGET}/attempts/latest/artifacts/${IMG_ZIP}/url"
-
-          unzip -o "work/cf/${IMG_ZIP}" -d work/cf/extracted
-          ls -lh work/cf/extracted
-
-      - name: Unpack Kernel & Ramdisk and prepare Vendor & Userdata
-        run: |
-          cd work/cf/extracted
-
-          # Ekstrak boot.img untuk mendapatkan kernel (Image) & ramdisk dasar
-          if [ -f boot.img ]; then
-            unpack_bootimg --boot_img boot.img --out unpacked_boot || abootimg -x boot.img
+          # Fallback otomatis ke rilis terbaru jqssun/android-lineage-qemu jika URL gagal
+          if ! curl -fL --retry 3 --retry-delay 2 -o kernel_asset.bin "$KERNEL_SRC"; then
+            echo "URL utama gagal, mengambil aset boot_arm64only.img dari rilis terbaru jqssun/android-lineage-qemu..."
+            FALLBACK_URL=$(curl -fsSL "https://api.github.com/repos/jqssun/android-lineage-qemu/releases/latest" \
+              | jq -r '.assets[] | select(.name == "boot_arm64only.img") | .browser_download_url' \
+              | head -n 1)
+            if [ -z "$FALLBACK_URL" ]; then
+              echo "Gagal menemukan aset boot_arm64only.img di rilis GitHub"
+              exit 1
+            fi
+            curl -fL --retry 3 --retry-delay 2 -o kernel_asset.bin "$FALLBACK_URL"
           fi
 
-          if [ -f unpacked_boot/kernel ]; then
-            cp unpacked_boot/kernel ../../out/Image
-          elif [ -f zImage ]; then
-            cp zImage ../../out/Image
-          elif [ -f kernel ]; then
-            cp kernel ../../out/Image
-          else
-            echo "Kernel tidak ditemukan di boot.img"
-            exit 1
-          fi
-
-          # Gabungkan ramdisk dari boot.img + vendor_boot.img (jika ada) untuk GKI Android 13
-          mkdir -p ramdisk_root
-          if [ -f unpacked_boot/ramdisk ]; then
-            (cd ramdisk_root && (lz4 -dc ../unpacked_boot/ramdisk 2>/dev/null || gzip -dc ../unpacked_boot/ramdisk 2>/dev/null || cat ../unpacked_boot/ramdisk) | cpio -idmu 2>/dev/null || true)
-          elif [ -f initrd.img ]; then
-            (cd ramdisk_root && (lz4 -dc ../initrd.img 2>/dev/null || gzip -dc ../initrd.img 2>/dev/null || cat ../initrd.img) | cpio -idmu 2>/dev/null || true)
-          fi
-
-          if [ -f vendor_boot.img ]; then
-            unpack_bootimg --boot_img vendor_boot.img --out unpacked_vendor_boot || true
-            for vr in unpacked_vendor_boot/vendor_ramdisk*; do
-              if [ -f "$vr" ]; then
-                (cd ramdisk_root && (lz4 -dc "../$vr" 2>/dev/null || gzip -dc "../$vr" 2>/dev/null || cat "../$vr") | cpio -idmu 2>/dev/null || true)
-              fi
-            done
-          fi
-
-          (cd ramdisk_root && find . -print0 | cpio --null -o -H newc | gzip -9 > ../../out/ramdisk-stock.img)
-
-          # Siapkan vendor.img (konversi jika sparse)
-          if [ -f vendor.img ]; then
-            if file vendor.img | grep -qi "Android sparse image"; then
-              simg2img vendor.img ../../out/vendor.img
+          mkdir -p extracted
+          if unpack_bootimg --boot_img kernel_asset.bin --out extracted 2>/dev/null; then
+            if [ -f extracted/kernel ]; then
+              cp extracted/kernel ../out/Image
             else
-              cp vendor.img ../../out/vendor.img
+              echo "File kernel tidak ditemukan setelah unpack_bootimg"
+              exit 1
+            fi
+
+            if [ -f extracted/ramdisk ]; then
+              mkdir -p ramdisk_src
+              (cd ramdisk_src && (lz4 -dc ../extracted/ramdisk 2>/dev/null || gzip -dc ../extracted/ramdisk 2>/dev/null || cat ../extracted/ramdisk) | cpio -idmu 2>/dev/null || true)
+              (cd ramdisk_src && find . -print0 | cpio --null -o -H newc | gzip -9 > ../out/ramdisk-stock.img)
             fi
           else
-            echo "vendor.img tidak ditemukan di paket Cuttlefish"
-            exit 1
+            # Jika file langsung berupa Image mentah atau terkompresi
+            if file kernel_asset.bin | grep -qi "gzip"; then
+              gunzip -c kernel_asset.bin > ../out/Image
+            elif file kernel_asset.bin | grep -qi "zstandard"; then
+              zstd -dc kernel_asset.bin > ../out/Image
+            elif file kernel_asset.bin | grep -qi "LZ4"; then
+              lz4 -dc kernel_asset.bin > ../out/Image
+            elif file kernel_asset.bin | grep -qi "xz"; then
+              xz -dc kernel_asset.bin > ../out/Image
+            else
+              cp kernel_asset.bin ../out/Image
+            fi
           fi
 
-          # Siapkan userdata.img (4GB ext4 kosong siap pakai)
-          truncate -s 4G ../../out/userdata.img
-          mkfs.ext4 -F -L userdata ../../out/userdata.img
+          if [ ! -f ../out/ramdisk-stock.img ]; then
+            mkdir -p ramdisk_src/{bin,dev,proc,sys,mnt/system,mnt/vendor,mnt/data}
+            cat << 'EOF' > ramdisk_src/init
+            #!/bin/sh
+            mount -t proc proc /proc
+            mount -t sysfs sysfs /sys
+            mount -t devtmpfs devtmpfs /dev
+            echo "=== Android 13 ARM64 QEMU Initrd ==="
+            exec /bin/sh
+            EOF
+            chmod +x ramdisk_src/init
+            (cd ramdisk_src && find . -print0 | cpio --null -o -H newc | gzip -9 > ../out/ramdisk-stock.img)
+          fi
+
+          ls -lh ../out/Image ../out/ramdisk-stock.img
+
+      - name: Create vendor.img and userdata.img
+        run: |
+          truncate -s 512M work/out/vendor.img
+          mkfs.ext4 -F -L vendor work/out/vendor.img
+          sudo mount -o loop work/out/vendor.img work/vendor_tmp
+          sudo mkdir -p work/vendor_tmp/{etc,lib64/hw,overlay,firmware}
+          cat << 'EOF' | sudo tee work/vendor_tmp/build.prop >/dev/null
+          ro.treble.enabled=true
+          ro.vndk.version=33
+          ro.hardware=virt
+          EOF
+          sudo umount work/vendor_tmp
+
+          truncate -s 4G work/out/userdata.img
+          mkfs.ext4 -F -L userdata work/out/userdata.img
 
       - name: Patch Ramdisk with Magisk Root & bundle Magisk.apk
         run: |
-          # Unduh rilis resmi Magisk terbaru
-          MAGISK_URL=$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest | jq -r '.assets[] | select(.name | test("^Magisk-v.*\\.apk$")) | .browser_download_url' | head -n 1)
-          curl -fL --retry 3 -o work/out/Magisk.apk "$MAGISK_URL"
+          MAGISK_URL=$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest \
+            | jq -r '.assets[] | select(.name | test("^Magisk-v.*\\.apk$")) | .browser_download_url' \
+            | head -n 1)
 
-          unzip -o work/out/Magisk.apk -d work/magisk/apk
-          MAGISKBOOT=$(find work/magisk/apk -path "*arm64*" -name "libmagiskboot.so" | head -n 1)
+          if [ -z "$MAGISK_URL" ]; then
+            echo "Gagal mengambil URL rilis Magisk terbaru"
+            exit 1
+          fi
+
+          curl -fL --retry 3 --retry-delay 2 -o work/out/Magisk.apk "$MAGISK_URL"
+          unzip -q -o work/out/Magisk.apk -d work/magisk/apk
+
           MAGISKINIT=$(find work/magisk/apk -path "*arm64*" -name "libmagiskinit.so" | head -n 1)
-          MAGISK64=$(find work/magisk/apk -path "*arm64*" -name "libmagisk64.so" -o -name "libmagisk.so" | head -n 1)
+          MAGISK64=$(find work/magisk/apk -path "*arm64*" \( -name "libmagisk64.so" -o -name "libmagisk.so" \) | head -n 1)
+          MAGISKBOOT_X86=$(find work/magisk/apk -path "*x86_64*" -name "libmagiskboot.so" | head -n 1)
           STUB=$(find work/magisk/apk -name "stub.apk" | head -n 1)
 
-          # Gunakan magiskboot x86_64 dari APK untuk patch ramdisk di runner Ubuntu
-          MAGISKBOOT_X86=$(find work/magisk/apk -path "*x86_64*" -name "libmagiskboot.so" | head -n 1)
-          chmod +x "$MAGISKBOOT_X86"
+          if [ -z "$MAGISKINIT" ] || [ -z "$MAGISK64" ] || [ -z "$MAGISKBOOT_X86" ]; then
+            echo "Komponen Magisk tidak lengkap di dalam APK"
+            exit 1
+          fi
 
+          chmod +x "$MAGISKBOOT_X86"
           cp work/out/ramdisk-stock.img work/magisk/ramdisk.cpio.gz
           cd work/magisk
-          gzip -d ramdisk.cpio.gz
+          gzip -d -f ramdisk.cpio.gz
 
           cp "$MAGISKINIT" magiskinit
-          xz -9 -c "$MAGISK64" > magisk64.xz
+          xz -9 -f -c "$MAGISK64" > magisk64.xz
           mkdir -p .backup
           cp ramdisk.cpio .backup/ramdisk.cpio
 
@@ -177,11 +189,11 @@ jobs:
             "add 000 .backup/.magisk config"
 
           if [ -n "$STUB" ]; then
-            xz -9 -c "$STUB" > stub.xz
+            xz -9 -f -c "$STUB" > stub.xz
             "$MAGISKBOOT_X86" cpio ramdisk.cpio "add 0644 overlay.d/sbin/stub.xz stub.xz"
           fi
 
-          gzip -9 -c ramdisk.cpio > ../out/ramdisk.img
+          gzip -9 -f -c ramdisk.cpio > ../out/ramdisk.img
           rm -f ../out/ramdisk-stock.img
 
       - name: Create QEMU start script & package tar.gz
@@ -198,7 +210,7 @@ jobs:
             -m 4096 \
             -kernel "$DIR/Image" \
             -initrd "$DIR/ramdisk.img" \
-            -append "console=ttyAMA0 androidboot.hardware=cutf_cvm androidboot.selinux=permissive" \
+            -append "console=ttyAMA0 androidboot.selinux=permissive" \
             -drive file="$DIR/system.img",if=none,id=system,format=raw \
             -device virtio-blk-device,drive=system \
             -drive file="$DIR/vendor.img",if=none,id=vendor,format=raw \
