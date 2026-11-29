@@ -50,18 +50,23 @@ jobs:
           cd work/raw
 
           echo "Mencari Build ID terbaru untuk ${BRANCH} / ${TARGET}..."
-          API_URL="https://androidbuildinternal.googleapis.com/android/internal/build/v3/builds?branch=${BRANCH}&target=${TARGET}&buildAttemptStatus=complete&successful=true&maxResults=1"
-          BUILD_ID=$(curl -sL "$API_URL" | jq -r '.builds[0].buildId')
+          STATUS_URL="https://ci.android.com/builds/branches/${BRANCH}/status.json"
+          BUILD_ID=$(curl -fsSL "$STATUS_URL" | jq -r --arg T "$TARGET" '
+            .targets[]
+            | select(.name == $T and .lastKnownGoodBuild != null)
+            | .lastKnownGoodBuild
+          ' | head -n 1)
 
           if [ -z "$BUILD_ID" ] || [ "$BUILD_ID" == "null" ]; then
-            echo "Gagal mengambil Build ID otomatis. Periksa nama branch/target."
+            echo "Gagal menemukan lastKnownGoodBuild untuk target ${TARGET} di branch ${BRANCH}."
             exit 1
           fi
 
           echo "Ditemukan Build ID: $BUILD_ID"
           echo "BUILD_ID=$BUILD_ID" >> $GITHUB_ENV
 
-          IMG_ZIP="${TARGET/-trunk_staging/}-img-${BUILD_ID}.zip"
+          BASE_TARGET=$(echo "$TARGET" | sed -E 's/-(trunk_staging|next)-(userdebug|user|eng)$//')
+          IMG_ZIP="${BASE_TARGET}-img-${BUILD_ID}.zip"
           DOWNLOAD_URL="https://ci.android.com/builds/submitted/${BUILD_ID}/${TARGET}/latest/raw/${IMG_ZIP}"
 
           echo "Mengunduh ${IMG_ZIP}..."
@@ -131,7 +136,6 @@ jobs:
           cp work/magisk_pkg/Magisk.apk work/qemu_bundle/Magisk.apk
           unzip -q work/magisk_pkg/Magisk.apk -d work/magisk_pkg/extracted
 
-          # Lokasi biner ARM64 di dalam Magisk APK (mendukung Magisk v27+ maupun v28+)
           LIB_DIR="work/magisk_pkg/extracted/lib/arm64-v8a"
           ls -lh "$LIB_DIR"
 
@@ -145,10 +149,8 @@ jobs:
             exit 1
           fi
 
-          # Siapkan struktur Magisk overlay di dalam rootfs ramdisk
           mkdir -p work/ramdisk_fs/overlay.d/sbin work/ramdisk_fs/.backup
 
-          # Simpan init asli ke .backup/init sebelum diganti magiskinit
           if [ -f work/ramdisk_fs/init ]; then
             cp -p work/ramdisk_fs/init work/ramdisk_fs/.backup/init
           fi
@@ -156,7 +158,6 @@ jobs:
           cp "$MAGISKINIT_BIN" work/ramdisk_fs/init
           chmod 0750 work/ramdisk_fs/init
 
-          # Kompres biner magisk ke overlay.d/sbin
           xz -9 -c "$MAGISK_BIN" > work/ramdisk_fs/overlay.d/sbin/magisk64.xz
           if [ -f "$LIB_DIR/libmagisk32.so" ]; then
             xz -9 -c "$LIB_DIR/libmagisk32.so" > work/ramdisk_fs/overlay.d/sbin/magisk32.xz
@@ -168,7 +169,6 @@ jobs:
             xz -9 -c "work/magisk_pkg/extracted/assets/stub.apk" > work/ramdisk_fs/overlay.d/sbin/stub.xz
           fi
 
-          # Konfigurasi Magisk init
           cat << 'EOF' > work/ramdisk_fs/.backup/.magisk
           KEEPVERITY=true
           KEEPFORCEENCRYPT=true
@@ -176,7 +176,6 @@ jobs:
           RECOVERYMODE=false
           EOF
 
-          # Repack seluruh ramdisk_fs menjadi satu ramdisk.img (cpio + gzip)
           (
             cd work/ramdisk_fs
             find . | cpio -o -H newc --quiet | gzip -9 > ../qemu_bundle/ramdisk.img
@@ -208,7 +207,6 @@ jobs:
           truncate -s "${USERDATA_GB}G" work/qemu_bundle/userdata.img
           mkfs.ext4 -F -L userdata work/qemu_bundle/userdata.img
 
-          # Bersihkan file sementara sebelum pengarsipan
           rm -rf work/raw work/unpack work/boot_out work/vboot_out work/ramdisk_fs work/magisk_pkg
           df -h
 
@@ -249,4 +247,3 @@ jobs:
             - **Build ID:** `${{ env.BUILD_ID }}`
             - **Isi Arsip:** `kernel`, `ramdisk.img` (patched Magisk), `system.img`, `vendor.img`, `userdata.img`, `Magisk.apk`, dan `run-qemu-example.sh`.
           files: ${{ env.ARCHIVE_NAME }}
-          
