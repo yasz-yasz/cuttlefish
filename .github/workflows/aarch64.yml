@@ -1,4 +1,4 @@
-name: Build PixelExperience 13 QEMU ARM64 Rooted
+name: Build PixelExperience 13 QEMU AARCH64 Rooted
 
 on:
   workflow_dispatch:
