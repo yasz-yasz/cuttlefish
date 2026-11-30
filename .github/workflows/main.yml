@@ -127,14 +127,7 @@ jobs:
 
           if [ ! -s ../out/ramdisk-stock.img ]; then
             mkdir -p ramdisk_src/bin ramdisk_src/dev ramdisk_src/proc ramdisk_src/sys
-            cat << 'EOF' > ramdisk_src/init
-#!/bin/sh
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
-echo "=== Android 13 ARM64 QEMU Initrd ==="
-exec /bin/sh
-EOF
+            printf '#!/bin/sh\nmount -t proc proc /proc\nmount -t sysfs sysfs /sys\nmount -t devtmpfs devtmpfs /dev\necho "=== Android 13 ARM64 QEMU Initrd ==="\nexec /bin/sh\n' > ramdisk_src/init
             chmod +x ramdisk_src/init
             (cd ramdisk_src && find . -print0 | cpio --null -o -H newc | gzip -9 > ../out/ramdisk-stock.img)
           fi
@@ -153,11 +146,7 @@ EOF
           mkfs.ext4 -F -L vendor work/out/vendor.img.tmp
           sudo mount -o loop work/out/vendor.img.tmp work/vendor_tmp
           sudo mkdir -p work/vendor_tmp/etc work/vendor_tmp/lib64/hw work/vendor_tmp/overlay work/vendor_tmp/firmware
-          cat << 'EOF' | sudo tee work/vendor_tmp/build.prop >/dev/null
-ro.treble.enabled=true
-ro.vndk.version=33
-ro.hardware=virt
-EOF
+          printf 'ro.treble.enabled=true\nro.vndk.version=33\nro.hardware=virt\n' | sudo tee work/vendor_tmp/build.prop >/dev/null
           sudo umount work/vendor_tmp
           mv work/out/vendor.img.tmp work/out/vendor.img
 
@@ -205,11 +194,7 @@ EOF
           mkdir -p .backup
           cp ramdisk.cpio .backup/ramdisk.cpio
 
-          cat << 'EOF' > config
-KEEPVERITY=false
-KEEPFORCEENCRYPT=false
-RECOVERYMODE=false
-EOF
+          printf 'KEEPVERITY=false\nKEEPFORCEENCRYPT=false\nRECOVERYMODE=false\n' > config
 
           "$MAGISKBOOT_X86" cpio ramdisk.cpio \
             "add 0750 init magiskinit" \
@@ -233,29 +218,29 @@ EOF
 
       - name: Create QEMU start script & package tar.gz
         run: |
-          cat << 'EOF' > work/out/start-qemu.sh
-#!/usr/bin/env bash
-set -e
-DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-
-qemu-system-aarch64 \
-  -machine virt,virtualization=on \
-  -cpu cortex-a72 \
-  -smp 4 \
-  -m 4096 \
-  -kernel "$DIR/Image" \
-  -initrd "$DIR/ramdisk.img" \
-  -append "console=ttyAMA0 androidboot.selinux=permissive" \
-  -drive file="$DIR/system.img",if=none,id=system,format=raw \
-  -device virtio-blk-device,drive=system \
-  -drive file="$DIR/vendor.img",if=none,id=vendor,format=raw \
-  -device virtio-blk-device,drive=vendor \
-  -drive file="$DIR/userdata.img",if=none,id=userdata,format=raw \
-  -device virtio-blk-device,drive=userdata \
-  -device virtio-gpu-pci \
-  -netdev user,id=net0,hostfwd=tcp::5555-:5555 \
-  -device virtio-net-device,netdev=net0
-EOF
+          {
+            echo '#!/usr/bin/env bash'
+            echo 'set -e'
+            echo 'DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"'
+            echo ''
+            echo 'qemu-system-aarch64 \'
+            echo '  -machine virt,virtualization=on \'
+            echo '  -cpu cortex-a72 \'
+            echo '  -smp 4 \'
+            echo '  -m 4096 \'
+            echo '  -kernel "$DIR/Image" \'
+            echo '  -initrd "$DIR/ramdisk.img" \'
+            echo '  -append "console=ttyAMA0 androidboot.selinux=permissive" \'
+            echo '  -drive file="$DIR/system.img",if=none,id=system,format=raw \'
+            echo '  -device virtio-blk-device,drive=system \'
+            echo '  -drive file="$DIR/vendor.img",if=none,id=vendor,format=raw \'
+            echo '  -device virtio-blk-device,drive=vendor \'
+            echo '  -drive file="$DIR/userdata.img",if=none,id=userdata,format=raw \'
+            echo '  -device virtio-blk-device,drive=userdata \'
+            echo '  -device virtio-gpu-pci \'
+            echo '  -netdev user,id=net0,hostfwd=tcp::5555-:5555 \'
+            echo '  -device virtio-net-device,netdev=net0'
+          } > work/out/start-qemu.sh
           chmod +x work/out/start-qemu.sh
 
           tar -czvf pe13-qemu-arm64-rooted.tar.gz -C work/out \
