@@ -57,28 +57,34 @@ jobs:
 
       - name: Download & extract PixelExperience 13 GSI (.img.xz)
         run: |
-          if [ -s work/out/system.img ]; then
-            echo "Lewati unduh/ekstrak GSI: work/out/system.img sudah ada dari cache."
-            ls -lh work/out/system.img
+          mkdir -p work/out work/gsi
+          OUT_DIR="$PWD/work/out"
+
+          if [ -s "$OUT_DIR/system.img" ]; then
+            echo "Lewati unduh/ekstrak GSI: system.img sudah ada dari cache."
+            ls -lh "$OUT_DIR/system.img"
             exit 0
           fi
 
           curl -fL --retry 5 --retry-delay 3 -o work/gsi/gsi.img.xz "${{ github.event.inputs.gsi_url }}"
           xz -d -f -v work/gsi/gsi.img.xz
           if file work/gsi/gsi.img | grep -qi "Android sparse image"; then
-            simg2img work/gsi/gsi.img work/out/system.img.tmp
+            simg2img work/gsi/gsi.img "$OUT_DIR/system.img.tmp"
             rm -f work/gsi/gsi.img
-            mv work/out/system.img.tmp work/out/system.img
+            mv "$OUT_DIR/system.img.tmp" "$OUT_DIR/system.img"
           else
-            mv work/gsi/gsi.img work/out/system.img
+            mv work/gsi/gsi.img "$OUT_DIR/system.img"
           fi
-          ls -lh work/out/system.img
+          ls -lh "$OUT_DIR/system.img"
 
       - name: Fetch ARM64 Kernel (Image) & Ramdisk from GitHub Release
         run: |
-          if [ -s work/out/Image ] && [ -s work/out/ramdisk-stock.img ]; then
+          mkdir -p work/out work/kernel
+          OUT_DIR="$PWD/work/out"
+
+          if [ -s "$OUT_DIR/Image" ] && [ -s "$OUT_DIR/ramdisk-stock.img" ]; then
             echo "Lewati ambil Kernel & Ramdisk: sudah ada dari cache."
-            ls -lh work/out/Image work/out/ramdisk-stock.img
+            ls -lh "$OUT_DIR/Image" "$OUT_DIR/ramdisk-stock.img"
             exit 0
           fi
 
@@ -97,68 +103,82 @@ jobs:
             curl -fL --retry 5 --retry-delay 3 -o kernel_asset.bin "$FALLBACK_URL"
           fi
 
-          mkdir -p extracted
+          rm -rf extracted ramdisk_src
+          mkdir -p extracted ramdisk_src
+
           if unpack_bootimg --boot_img kernel_asset.bin --out extracted 2>/dev/null; then
             if [ -f extracted/kernel ]; then
-              cp extracted/kernel ../out/Image
+              cp extracted/kernel "$OUT_DIR/Image.tmp"
+              mv "$OUT_DIR/Image.tmp" "$OUT_DIR/Image"
             else
               echo "File kernel tidak ditemukan setelah unpack_bootimg"
               exit 1
             fi
 
-            if [ -f extracted/ramdisk ]; then
-              mkdir -p ramdisk_src
+            if [ -f extracted/ramdisk ] && [ -s extracted/ramdisk ]; then
               (cd ramdisk_src && (lz4 -dc ../extracted/ramdisk 2>/dev/null || gzip -dc ../extracted/ramdisk 2>/dev/null || cat ../extracted/ramdisk) | cpio -idmu 2>/dev/null || true)
-              (cd ramdisk_src && find . -print0 | cpio --null -o -H newc | gzip -9 > ../out/ramdisk-stock.img)
+              if [ -n "$(ls -A ramdisk_src 2>/dev/null)" ]; then
+                (cd ramdisk_src && find . -print0 | cpio --null -o -H newc | gzip -9 > "$OUT_DIR/ramdisk-stock.img.tmp")
+                mv "$OUT_DIR/ramdisk-stock.img.tmp" "$OUT_DIR/ramdisk-stock.img"
+              fi
             fi
           else
             if file kernel_asset.bin | grep -qi "gzip"; then
-              gunzip -c kernel_asset.bin > ../out/Image
+              gunzip -c kernel_asset.bin > "$OUT_DIR/Image.tmp"
             elif file kernel_asset.bin | grep -qi "zstandard"; then
-              zstd -dc kernel_asset.bin > ../out/Image
+              zstd -dc kernel_asset.bin > "$OUT_DIR/Image.tmp"
             elif file kernel_asset.bin | grep -qi "LZ4"; then
-              lz4 -dc kernel_asset.bin > ../out/Image
+              lz4 -dc kernel_asset.bin > "$OUT_DIR/Image.tmp"
             elif file kernel_asset.bin | grep -qi "xz"; then
-              xz -dc kernel_asset.bin > ../out/Image
+              xz -dc kernel_asset.bin > "$OUT_DIR/Image.tmp"
             else
-              cp kernel_asset.bin ../out/Image
+              cp kernel_asset.bin "$OUT_DIR/Image.tmp"
             fi
+            mv "$OUT_DIR/Image.tmp" "$OUT_DIR/Image"
           fi
 
-          if [ ! -s ../out/ramdisk-stock.img ]; then
+          if [ ! -s "$OUT_DIR/ramdisk-stock.img" ]; then
             mkdir -p ramdisk_src/bin ramdisk_src/dev ramdisk_src/proc ramdisk_src/sys
             printf '#!/bin/sh\nmount -t proc proc /proc\nmount -t sysfs sysfs /sys\nmount -t devtmpfs devtmpfs /dev\necho "=== Android 13 ARM64 QEMU Initrd ==="\nexec /bin/sh\n' > ramdisk_src/init
             chmod +x ramdisk_src/init
-            (cd ramdisk_src && find . -print0 | cpio --null -o -H newc | gzip -9 > ../out/ramdisk-stock.img)
+            (cd ramdisk_src && find . -print0 | cpio --null -o -H newc | gzip -9 > "$OUT_DIR/ramdisk-stock.img.tmp")
+            mv "$OUT_DIR/ramdisk-stock.img.tmp" "$OUT_DIR/ramdisk-stock.img"
           fi
 
-          ls -lh ../out/Image ../out/ramdisk-stock.img
+          ls -lh "$OUT_DIR/Image" "$OUT_DIR/ramdisk-stock.img"
 
       - name: Create vendor.img and userdata.img
         run: |
-          if [ -s work/out/vendor.img ] && [ -s work/out/userdata.img ]; then
+          mkdir -p work/out work/vendor_tmp
+          OUT_DIR="$PWD/work/out"
+
+          if [ -s "$OUT_DIR/vendor.img" ] && [ -s "$OUT_DIR/userdata.img" ]; then
             echo "Lewati pembuatan vendor.img & userdata.img: sudah ada dari cache."
-            ls -lh work/out/vendor.img work/out/userdata.img
+            ls -lh "$OUT_DIR/vendor.img" "$OUT_DIR/userdata.img"
             exit 0
           fi
 
-          truncate -s 512M work/out/vendor.img.tmp
-          mkfs.ext4 -F -L vendor work/out/vendor.img.tmp
-          sudo mount -o loop work/out/vendor.img.tmp work/vendor_tmp
+          truncate -s 512M "$OUT_DIR/vendor.img.tmp"
+          mkfs.ext4 -F -L vendor "$OUT_DIR/vendor.img.tmp"
+          sudo mount -o loop "$OUT_DIR/vendor.img.tmp" work/vendor_tmp
           sudo mkdir -p work/vendor_tmp/etc work/vendor_tmp/lib64/hw work/vendor_tmp/overlay work/vendor_tmp/firmware
           printf 'ro.treble.enabled=true\nro.vndk.version=33\nro.hardware=virt\n' | sudo tee work/vendor_tmp/build.prop >/dev/null
           sudo umount work/vendor_tmp
-          mv work/out/vendor.img.tmp work/out/vendor.img
+          mv "$OUT_DIR/vendor.img.tmp" "$OUT_DIR/vendor.img"
 
-          truncate -s 4G work/out/userdata.img.tmp
-          mkfs.ext4 -F -L userdata work/out/userdata.img.tmp
-          mv work/out/userdata.img.tmp work/out/userdata.img
+          truncate -s 4G "$OUT_DIR/userdata.img.tmp"
+          mkfs.ext4 -F -L userdata "$OUT_DIR/userdata.img.tmp"
+          mv "$OUT_DIR/userdata.img.tmp" "$OUT_DIR/userdata.img"
 
       - name: Patch Ramdisk with Magisk Root & bundle Magisk.apk
         run: |
-          if [ -s work/out/ramdisk.img ] && [ -s work/out/Magisk.apk ]; then
-            echo "Lewati patch Magisk: work/out/ramdisk.img dan Magisk.apk sudah ada dari cache."
-            ls -lh work/out/ramdisk.img work/out/Magisk.apk
+          mkdir -p work/out work/magisk
+          OUT_DIR="$PWD/work/out"
+          MAGISK_DIR="$PWD/work/magisk"
+
+          if [ -s "$OUT_DIR/ramdisk.img" ] && [ -s "$OUT_DIR/Magisk.apk" ]; then
+            echo "Lewati patch Magisk: ramdisk.img dan Magisk.apk sudah ada dari cache."
+            ls -lh "$OUT_DIR/ramdisk.img" "$OUT_DIR/Magisk.apk"
             exit 0
           fi
 
@@ -171,13 +191,15 @@ jobs:
             exit 1
           fi
 
-          curl -fL --retry 5 --retry-delay 3 -o work/out/Magisk.apk.tmp "$MAGISK_URL"
-          unzip -q -o work/out/Magisk.apk.tmp -d work/magisk/apk
+          curl -fL --retry 5 --retry-delay 3 -o "$OUT_DIR/Magisk.apk.tmp" "$MAGISK_URL"
+          rm -rf "$MAGISK_DIR/apk"
+          mkdir -p "$MAGISK_DIR/apk"
+          unzip -q -o "$OUT_DIR/Magisk.apk.tmp" -d "$MAGISK_DIR/apk"
 
-          MAGISKINIT=$(find work/magisk/apk -path "*arm64*" -name "libmagiskinit.so" | head -n 1)
-          MAGISK64=$(find work/magisk/apk -path "*arm64*" \( -name "libmagisk64.so" -o -name "libmagisk.so" \) | head -n 1)
-          MAGISKBOOT_X86=$(find work/magisk/apk -path "*x86_64*" -name "libmagiskboot.so" | head -n 1)
-          STUB=$(find work/magisk/apk -name "stub.apk" | head -n 1)
+          MAGISKINIT=$(find "$MAGISK_DIR/apk" -path "*arm64*" -name "libmagiskinit.so" | head -n 1)
+          MAGISK64=$(find "$MAGISK_DIR/apk" -path "*arm64*" \( -name "libmagisk64.so" -o -name "libmagisk.so" \) | head -n 1)
+          MAGISKBOOT_X86=$(find "$MAGISK_DIR/apk" -path "*x86_64*" -name "libmagiskboot.so" | head -n 1)
+          STUB=$(find "$MAGISK_DIR/apk" -name "stub.apk" | head -n 1)
 
           if [ -z "$MAGISKINIT" ] || [ -z "$MAGISK64" ] || [ -z "$MAGISKBOOT_X86" ]; then
             echo "Komponen Magisk tidak lengkap di dalam APK"
@@ -185,8 +207,8 @@ jobs:
           fi
 
           chmod +x "$MAGISKBOOT_X86"
-          cp work/out/ramdisk-stock.img work/magisk/ramdisk.cpio.gz
-          cd work/magisk
+          cp "$OUT_DIR/ramdisk-stock.img" "$MAGISK_DIR/ramdisk.cpio.gz"
+          cd "$MAGISK_DIR"
           gzip -d -f ramdisk.cpio.gz
 
           cp "$MAGISKINIT" magiskinit
@@ -211,13 +233,16 @@ jobs:
             "$MAGISKBOOT_X86" cpio ramdisk.cpio "add 0644 overlay.d/sbin/stub.xz stub.xz"
           fi
 
-          gzip -9 -f -c ramdisk.cpio > ../out/ramdisk.img.tmp
-          mv ../out/ramdisk.img.tmp ../out/ramdisk.img
-          mv ../out/Magisk.apk.tmp ../out/Magisk.apk
-          rm -f ../out/ramdisk-stock.img
+          gzip -9 -f -c ramdisk.cpio > "$OUT_DIR/ramdisk.img.tmp"
+          mv "$OUT_DIR/ramdisk.img.tmp" "$OUT_DIR/ramdisk.img"
+          mv "$OUT_DIR/Magisk.apk.tmp" "$OUT_DIR/Magisk.apk"
+          rm -f "$OUT_DIR/ramdisk-stock.img"
 
       - name: Create QEMU start script & package tar.gz
         run: |
+          mkdir -p work/out
+          OUT_DIR="$PWD/work/out"
+
           {
             echo '#!/usr/bin/env bash'
             echo 'set -e'
@@ -240,10 +265,10 @@ jobs:
             echo '  -device virtio-gpu-pci \'
             echo '  -netdev user,id=net0,hostfwd=tcp::5555-:5555 \'
             echo '  -device virtio-net-device,netdev=net0'
-          } > work/out/start-qemu.sh
-          chmod +x work/out/start-qemu.sh
+          } > "$OUT_DIR/start-qemu.sh"
+          chmod +x "$OUT_DIR/start-qemu.sh"
 
-          tar -czvf pe13-qemu-arm64-rooted.tar.gz -C work/out \
+          tar -czvf pe13-qemu-arm64-rooted.tar.gz -C "$OUT_DIR" \
             Image \
             ramdisk.img \
             system.img \
