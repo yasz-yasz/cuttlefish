@@ -1,4 +1,4 @@
-name: Build PixelExperience 13 QEMU AARCH64 Rooted
+name: Build PixelExperience 13 QEMU ARRCH4 Rooted
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ on:
         required: true
         default: "https://github.com/ponces/treble_build_pe/releases/download/v2023.09.14-plus/PixelExperience_Plus_arm64-ab-13.0-20230914-UNOFFICIAL.img.xz"
       kernel_url:
-        description: "URL aset rilis GitHub kernel / boot.img ARM64"
+        description: "URL aset rilis GitHub kernel / boot.img aarch64"
         required: true
         default: "https://github.com/jqssun/android-lineage-qemu/releases/download/v2026.11.24/boot_arm64only.img"
       vendor_url:
@@ -86,15 +86,15 @@ jobs:
           fi
           ls -lh "$OUT_DIR/system.img"
 
-      - name: Fetch ARM64 Kernel, Ramdisk & Vendor from GitHub Release
+      - name: Fetch aarch64 Kernel (Image), Ramdisk & Vendor
         run: |
           OUT_DIR="$GITHUB_WORKSPACE/work/out"
           KERN_DIR="$GITHUB_WORKSPACE/work/kernel"
           mkdir -p "$OUT_DIR" "$KERN_DIR"
 
-          if [ -s "$OUT_DIR/Image" ] && [ -s "$OUT_DIR/ramdisk-stock.img" ] && [ -s "$OUT_DIR/vendor.img" ]; then
+          if [ -s "$OUT_DIR/Image" ] && { [ -s "$OUT_DIR/ramdisk-stock.img" ] || [ -s "$OUT_DIR/ramdisk.img" ]; } && [ -s "$OUT_DIR/vendor.img" ]; then
             echo "Lewati ambil Kernel, Ramdisk & Vendor: sudah ada dari cache."
-            ls -lh "$OUT_DIR/Image" "$OUT_DIR/ramdisk-stock.img" "$OUT_DIR/vendor.img"
+            ls -lh "$OUT_DIR/Image" "$OUT_DIR/vendor.img"
             exit 0
           fi
 
@@ -171,14 +171,21 @@ jobs:
             mv "$OUT_DIR/Image.tmp" "$OUT_DIR/Image"
           fi
 
+          # Fallback jika ramdisk belum terbentuk dari boot.img
           if [ ! -s "$OUT_DIR/ramdisk-stock.img" ]; then
             mkdir -p ramdisk_src/bin ramdisk_src/dev ramdisk_src/proc ramdisk_src/sys
-            printf '#!/bin/sh\nmount -t proc proc /proc\nmount -t sysfs sysfs /sys\nmount -t devtmpfs devtmpfs /dev\necho "=== Android 13 ARM64 QEMU Initrd ==="\nexec /bin/sh\n' > ramdisk_src/init
+            printf '#!/bin/sh\nmount -t proc proc /proc\nmount -t sysfs sysfs /sys\nmount -t devtmpfs devtmpfs /dev\necho "=== Android 13 aarch64 QEMU Initrd ==="\nexec /bin/sh\n' > ramdisk_src/init
             chmod +x ramdisk_src/init
             (cd ramdisk_src && find . -print0 | cpio --null -o -H newc | gzip -9 > "$OUT_DIR/ramdisk-stock.img.tmp")
             mv "$OUT_DIR/ramdisk-stock.img.tmp" "$OUT_DIR/ramdisk-stock.img"
           fi
 
+          # Verifikasi ukuran & tipe file kernel aarch64
+          if [ ! -s "$OUT_DIR/Image" ]; then
+            echo "Kernel Image kosong atau tidak valid."
+            exit 1
+          fi
+          file "$OUT_DIR/Image"
           ls -lh "$OUT_DIR/Image" "$OUT_DIR/ramdisk-stock.img"
           [ -s "$OUT_DIR/vendor.img" ] && ls -lh "$OUT_DIR/vendor.img"
 
@@ -275,10 +282,17 @@ jobs:
           mv "$OUT_DIR/Magisk.apk.tmp" "$OUT_DIR/Magisk.apk"
           rm -f "$OUT_DIR/ramdisk-stock.img"
 
-      - name: Create QEMU start script & package tar.gz
+      - name: Create QEMU aarch64 start script & package tar.gz
         run: |
           OUT_DIR="$GITHUB_WORKSPACE/work/out"
           mkdir -p "$OUT_DIR"
+
+          for req in Image ramdisk.img system.img vendor.img userdata.img Magisk.apk; do
+            if [ ! -s "$OUT_DIR/$req" ]; then
+              echo "Berkas wajib tidak ditemukan atau kosong: $OUT_DIR/$req"
+              exit 1
+            fi
+          done
 
           {
             echo '#!/usr/bin/env bash'
@@ -314,6 +328,7 @@ jobs:
             Magisk.apk \
             start-qemu.sh
 
+          tar -tzvf "$GITHUB_WORKSPACE/pe13-qemu-arm64-rooted.tar.gz"
           ls -lh "$GITHUB_WORKSPACE/pe13-qemu-arm64-rooted.tar.gz"
 
       - name: Upload artifact
