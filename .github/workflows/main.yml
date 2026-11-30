@@ -45,7 +45,11 @@ jobs:
 
       - name: Prepare directories
         run: |
-          mkdir -p work/{gsi,kernel,magisk,vendor_tmp,out}
+          mkdir -p "$GITHUB_WORKSPACE/work/gsi" \
+            "$GITHUB_WORKSPACE/work/kernel" \
+            "$GITHUB_WORKSPACE/work/magisk" \
+            "$GITHUB_WORKSPACE/work/vendor_tmp" \
+            "$GITHUB_WORKSPACE/work/out"
 
       - name: Restore cached build artifacts (resume from failed step)
         uses: actions/cache@v4
@@ -57,8 +61,9 @@ jobs:
 
       - name: Download & extract PixelExperience 13 GSI (.img.xz)
         run: |
-          mkdir -p work/out work/gsi
-          OUT_DIR="$PWD/work/out"
+          OUT_DIR="$GITHUB_WORKSPACE/work/out"
+          GSI_DIR="$GITHUB_WORKSPACE/work/gsi"
+          mkdir -p "$OUT_DIR" "$GSI_DIR"
 
           if [ -s "$OUT_DIR/system.img" ]; then
             echo "Lewati unduh/ekstrak GSI: system.img sudah ada dari cache."
@@ -66,21 +71,22 @@ jobs:
             exit 0
           fi
 
-          curl -fL --retry 5 --retry-delay 3 -o work/gsi/gsi.img.xz "${{ github.event.inputs.gsi_url }}"
-          xz -d -f -v work/gsi/gsi.img.xz
-          if file work/gsi/gsi.img | grep -qi "Android sparse image"; then
-            simg2img work/gsi/gsi.img "$OUT_DIR/system.img.tmp"
-            rm -f work/gsi/gsi.img
+          curl -fL --retry 5 --retry-delay 3 -o "$GSI_DIR/gsi.img.xz" "${{ github.event.inputs.gsi_url }}"
+          xz -d -f -v "$GSI_DIR/gsi.img.xz"
+          if file "$GSI_DIR/gsi.img" | grep -qi "Android sparse image"; then
+            simg2img "$GSI_DIR/gsi.img" "$OUT_DIR/system.img.tmp"
+            rm -f "$GSI_DIR/gsi.img"
             mv "$OUT_DIR/system.img.tmp" "$OUT_DIR/system.img"
           else
-            mv work/gsi/gsi.img "$OUT_DIR/system.img"
+            mv "$GSI_DIR/gsi.img" "$OUT_DIR/system.img"
           fi
           ls -lh "$OUT_DIR/system.img"
 
       - name: Fetch ARM64 Kernel (Image) & Ramdisk from GitHub Release
         run: |
-          mkdir -p work/out work/kernel
-          OUT_DIR="$PWD/work/out"
+          OUT_DIR="$GITHUB_WORKSPACE/work/out"
+          KERN_DIR="$GITHUB_WORKSPACE/work/kernel"
+          mkdir -p "$OUT_DIR" "$KERN_DIR"
 
           if [ -s "$OUT_DIR/Image" ] && [ -s "$OUT_DIR/ramdisk-stock.img" ]; then
             echo "Lewati ambil Kernel & Ramdisk: sudah ada dari cache."
@@ -88,7 +94,7 @@ jobs:
             exit 0
           fi
 
-          cd work/kernel
+          cd "$KERN_DIR"
           KERNEL_SRC="${{ github.event.inputs.kernel_url }}"
 
           if ! curl -fL --retry 5 --retry-delay 3 -o kernel_asset.bin "$KERNEL_SRC"; then
@@ -116,7 +122,7 @@ jobs:
             fi
 
             if [ -f extracted/ramdisk ] && [ -s extracted/ramdisk ]; then
-              (cd ramdisk_src && (lz4 -dc ../extracted/ramdisk 2>/dev/null || gzip -dc ../extracted/ramdisk 2>/dev/null || cat ../extracted/ramdisk) | cpio -idmu 2>/dev/null || true)
+              (cd ramdisk_src && (lz4 -dc "$KERN_DIR/extracted/ramdisk" 2>/dev/null || gzip -dc "$KERN_DIR/extracted/ramdisk" 2>/dev/null || cat "$KERN_DIR/extracted/ramdisk") | cpio -idmu 2>/dev/null || true)
               if [ -n "$(ls -A ramdisk_src 2>/dev/null)" ]; then
                 (cd ramdisk_src && find . -print0 | cpio --null -o -H newc | gzip -9 > "$OUT_DIR/ramdisk-stock.img.tmp")
                 mv "$OUT_DIR/ramdisk-stock.img.tmp" "$OUT_DIR/ramdisk-stock.img"
@@ -149,8 +155,9 @@ jobs:
 
       - name: Create vendor.img and userdata.img
         run: |
-          mkdir -p work/out work/vendor_tmp
-          OUT_DIR="$PWD/work/out"
+          OUT_DIR="$GITHUB_WORKSPACE/work/out"
+          VND_TMP="$GITHUB_WORKSPACE/work/vendor_tmp"
+          mkdir -p "$OUT_DIR" "$VND_TMP"
 
           if [ -s "$OUT_DIR/vendor.img" ] && [ -s "$OUT_DIR/userdata.img" ]; then
             echo "Lewati pembuatan vendor.img & userdata.img: sudah ada dari cache."
@@ -160,10 +167,10 @@ jobs:
 
           truncate -s 512M "$OUT_DIR/vendor.img.tmp"
           mkfs.ext4 -F -L vendor "$OUT_DIR/vendor.img.tmp"
-          sudo mount -o loop "$OUT_DIR/vendor.img.tmp" work/vendor_tmp
-          sudo mkdir -p work/vendor_tmp/etc work/vendor_tmp/lib64/hw work/vendor_tmp/overlay work/vendor_tmp/firmware
-          printf 'ro.treble.enabled=true\nro.vndk.version=33\nro.hardware=virt\n' | sudo tee work/vendor_tmp/build.prop >/dev/null
-          sudo umount work/vendor_tmp
+          sudo mount -o loop "$OUT_DIR/vendor.img.tmp" "$VND_TMP"
+          sudo mkdir -p "$VND_TMP/etc" "$VND_TMP/lib64/hw" "$VND_TMP/overlay" "$VND_TMP/firmware"
+          printf 'ro.treble.enabled=true\nro.vndk.version=33\nro.hardware=virt\n' | sudo tee "$VND_TMP/build.prop" >/dev/null
+          sudo umount "$VND_TMP"
           mv "$OUT_DIR/vendor.img.tmp" "$OUT_DIR/vendor.img"
 
           truncate -s 4G "$OUT_DIR/userdata.img.tmp"
@@ -172,9 +179,9 @@ jobs:
 
       - name: Patch Ramdisk with Magisk Root & bundle Magisk.apk
         run: |
-          mkdir -p work/out work/magisk
-          OUT_DIR="$PWD/work/out"
-          MAGISK_DIR="$PWD/work/magisk"
+          OUT_DIR="$GITHUB_WORKSPACE/work/out"
+          MAGISK_DIR="$GITHUB_WORKSPACE/work/magisk"
+          mkdir -p "$OUT_DIR" "$MAGISK_DIR"
 
           if [ -s "$OUT_DIR/ramdisk.img" ] && [ -s "$OUT_DIR/Magisk.apk" ]; then
             echo "Lewati patch Magisk: ramdisk.img dan Magisk.apk sudah ada dari cache."
@@ -240,8 +247,8 @@ jobs:
 
       - name: Create QEMU start script & package tar.gz
         run: |
-          mkdir -p work/out
-          OUT_DIR="$PWD/work/out"
+          OUT_DIR="$GITHUB_WORKSPACE/work/out"
+          mkdir -p "$OUT_DIR"
 
           {
             echo '#!/usr/bin/env bash'
@@ -268,7 +275,7 @@ jobs:
           } > "$OUT_DIR/start-qemu.sh"
           chmod +x "$OUT_DIR/start-qemu.sh"
 
-          tar -czvf pe13-qemu-arm64-rooted.tar.gz -C "$OUT_DIR" \
+          tar -czvf "$GITHUB_WORKSPACE/pe13-qemu-arm64-rooted.tar.gz" -C "$OUT_DIR" \
             Image \
             ramdisk.img \
             system.img \
@@ -277,7 +284,7 @@ jobs:
             Magisk.apk \
             start-qemu.sh
 
-          ls -lh pe13-qemu-arm64-rooted.tar.gz
+          ls -lh "$GITHUB_WORKSPACE/pe13-qemu-arm64-rooted.tar.gz"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
